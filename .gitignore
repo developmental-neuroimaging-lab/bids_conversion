@@ -1,0 +1,6 @@
+# pycache used by GitHub copilot
+__pycache__
+
+# spotlight indexing, nobody asked for htis
+.DS_Store
+
