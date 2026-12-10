@@ -218,7 +218,9 @@ python pdp_bids_conversion.py --mapping-csv [--dry-run]
 - Inputs:
     - --mapping-csv: filepath to study-code_sub-ses_mapping.csv
     - dcm2bids config file (no input arg right now)
+    - --report: reviews modalities which have failed conversion by copying .zip archives for modalities marked as missing from the BIDS destination to a local workspace, unzipping archives, and reading dicoms to look for incomplete images. Criteria used are: fewer slices than prescribed by ImagesInAcquisition, or missing InstanceNumber values. Results are printed to terminal only. Errors are added in the conversion log to the images_suspected_incomplete column.
     - --dry-run: report planned actions for review
+    - --force SUB/SES: forces reconversion for a subject/session even if conversion is marked as successful in the conversion log output.
     - --limit N: only process the first N subjects
 - Outputs:
     - BIDS .nii/.json pairs for all modalities that can be successfully parsed

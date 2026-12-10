@@ -4,3 +4,4 @@ __pycache__
 # spotlight indexing, nobody asked for htis
 .DS_Store
 
+*.pyc

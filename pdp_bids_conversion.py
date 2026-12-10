@@ -18,6 +18,15 @@ Each row's Source Directory and Original Folder Name identify its source:
 The command-line options are:
     --dry-run       Check the mapping and source folders without converting.
     --limit N       Process at most N eligible sessions (useful for a pilot).
+    --force SUB/SES Reconvert one session even if it is already converted.
+                    Repeat the option for more sessions.
+    --report        Summarize partial and failed sessions from the log. DICOM
+                    shortfalls are listed from the log. Sessions that are
+                    partial, failed, or missing a modality are copied locally,
+                    unzipped, and checked for series with fewer images than
+                    prescribed or gaps in InstanceNumber. A per-modality table
+                    counts ZIP image datasets and how many were checked and
+                    flagged. Nothing is converted.
 
 Make sure the local workspace has enough free space for one session's
 uncompressed DICOMs and temporary converted output.
@@ -32,14 +41,20 @@ is also accepted for compatibility. Rows with notes are processed as mapped,
 but their notes are printed for review. Existing destination files
 with matching names and sizes are skipped regardless of modification time.
 Different-size files are copied over; older files not produced by the new
-conversion are left in place. On reruns, a mapping is skipped when the log
-contains a prior successful conversion for its subject/session and NIfTI output
-still exists. Duplicate mapping rows skipped for this reason are noted in the
-log. New conversion attempts and skipped rows are appended to the existing CSV
-log beside this script; previous log rows are not rewritten.
+conversion are left in place. On reruns, a mapping is skipped when its log row has status converted,
+NIfTI output still exists, and no raw modality is missing without a note. A session whose converted output lacks some raw
+modalities is recorded as partial and is retried on the next run. The only
+exception is a note in the Bryce_followup column containing "<MODALITY> image
+incomplete" for each missing modality (for example, "DWI image incomplete, T2
+image incomplete"). Sessions with noted modalities are skipped once their
+other modalities are present. Sessions skipped this way do not add log rows, since a skip requires
+an existing converted row. Attempts update their subject/session row in the CSV
+log at LOG_FILE, which is rewritten atomically with all other rows preserved.
+Each dcm2bids run is also saved to Z_logs-archive with a timestamp in its name.
+The run stops before processing if a source directory is unreachable.
 
 The mapping CSV must include the columns Source Directory, Original Folder
-Name, Site, Subject Folder, Sorted Folder Name, and Notes. Source Directory is
+Name, Site, Subject Folder, Session Folder, and Notes. Source Directory is
 an absolute directory path; the DICOM folder is its child named by Original
 Folder Name.
 """
@@ -49,14 +64,18 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import datetime, timezone
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+import pydicom
 
 
 MAPPING_CSV = Path(
@@ -69,13 +88,14 @@ DCM2BIDS_CONFIG = Path(
 )
 DESTINATION = Path("/Volumes/BIDS/CL_PDP_2026-reconvert/site-Calgary")
 LOG_FILE = Path("/Volumes/BIDS/CL_PDP_2026-reconvert/code/bids_pdp-reconvert_2026_log.csv")
+ARCHIVE_LOG_DIR = Path("/Volumes/BIDS/CL_PDP_2026-reconvert/code/Z_logs-archive")
 
 REQUIRED_COLUMNS = {
     "Source Directory",
     "Original Folder Name",
     "Site",
     "Subject Folder",
-    "Sorted Folder Name",
+    "Session Folder",
     "Notes",
 }
 SUBJECT_PATTERN = re.compile(r"sub-[A-Za-z0-9]+\Z")
@@ -95,18 +115,29 @@ RAW_MODALITY_LABELS = {
 }
 
 LOG_COLUMNS = (
-    "timestamp_utc",
+    "date_last_modified",
     "original_folder",
     "subject",
     "session",
     "status",
+    "last_attempt_utc",
+    "attempts",
     "raw_modalities",
     "destination_modalities",
     "raw_modalities_missing_from_destination",
+    "incomplete_series",
+    "images_suspected_incomplete",
     "files_copied",
     "files_skipped_same_size",
     "error",
+    "dcm2bids_log",
 )
+# Manually maintained by the user. The script preserves this column and never writes it.
+USER_NOTES_COLUMN = "Bryce_followup"
+INCOMPLETE_NOTE_PATTERN = re.compile(r"([A-Za-z0-9*]+)\s+image\s+incomplete", re.IGNORECASE)
+# Written by the script (and by hand). Entries look like "DWI series 5", comma-separated.
+SUSPECTED_COLUMN = "images_suspected_incomplete"
+SUSPECTED_ENTRY_PATTERN = re.compile(r"^\s*(.+?)\s+series\s+(\d+)\s*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -131,6 +162,16 @@ class ConversionResult:
     files_copied: int
     files_skipped_same_size: int
     error: str = ""
+    incomplete_series: tuple[str, ...] = ()
+    dcm2bids_log: str = ""
+
+
+def parse_session_target(text: str) -> tuple[str, str]:
+    """Parse a SUBJECT/SESSION value, such as sub-01/ses-01, for --force."""
+    parts = [part.strip() for part in text.split("/")]
+    if len(parts) != 2 or not all(parts):
+        raise argparse.ArgumentTypeError(f"expected SUBJECT/SESSION, got {text!r}")
+    return parts[0], parts[1]
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -159,6 +200,19 @@ def parse_arguments() -> argparse.Namespace:
         metavar="N",
         help="process at most N eligible sessions, in CSV order",
     )
+    parser.add_argument(
+        "--force",
+        action="append",
+        type=parse_session_target,
+        default=[],
+        metavar="SUB/SES",
+        help="reconvert this session even if it is already converted (repeatable)",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="summarize partial, failed, and incomplete sessions from the log",
+    )
     arguments = parser.parse_args()
     if arguments.limit is not None and arguments.limit < 1:
         parser.error("--limit must be a positive integer")
@@ -184,7 +238,7 @@ def read_jobs(mapping_csv: Path, destination: Path) -> tuple[list[ConversionJob]
             original_folder = (row.get("Original Folder Name") or "").strip()
             site = (row.get("Site") or "").strip()
             subject = (row.get("Subject Folder") or "").strip()
-            session = (row.get("Sorted Folder Name") or "").strip()
+            session = (row.get("Session Folder") or "").strip()
             notes = (row.get("Notes") or "").strip()
 
             if session.casefold() in IGNORED_SESSION_LABELS:
@@ -299,14 +353,9 @@ def extract_all_archives(staged_source: Path) -> int:
         archive_path.unlink()
 
 
-def detect_raw_modalities(staged_source: Path) -> tuple[str, ...]:
-    """Infer raw modalities from archive and extracted path names.
-
-    This deliberately follows the existing modality checker's name-pattern
-    approach. It does not inspect DICOM headers, so folders/archives whose
-    names contain no modality label may not be identified.
-    """
-    path_labels = [path.name.casefold() for path in staged_source.rglob("*")]
+def modalities_from_names(names: Iterable[str]) -> tuple[str, ...]:
+    """Infer raw modalities from names using RAW_MODALITY_LABELS."""
+    path_labels = [name.casefold() for name in names]
     detected = []
     for modality, labels in RAW_MODALITY_LABELS.items():
         if modality == "T2":
@@ -321,6 +370,16 @@ def detect_raw_modalities(staged_source: Path) -> tuple[str, ...]:
         if found:
             detected.append(modality)
     return tuple(detected)
+
+
+def detect_raw_modalities(staged_source: Path) -> tuple[str, ...]:
+    """Infer raw modalities from archive and extracted path names.
+
+    This deliberately follows the existing modality checker's name-pattern
+    approach. It does not inspect DICOM headers, so folders/archives whose
+    names contain no modality label may not be identified.
+    """
+    return modalities_from_names(path.name for path in staged_source.rglob("*"))
 
 
 def detect_bids_modalities(session_directory: Path) -> tuple[str, ...]:
@@ -407,10 +466,76 @@ def merge_files_size_only(source: Path, destination: Path) -> tuple[int, int]:
     return copied, skipped_same_size
 
 
+def inspect_dicom_series(source_folder: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Check DICOM series for shortfalls and gaps in slice numbering.
+
+    Returns (short_series, gap_findings). A series is short when it has fewer
+    images than Images in Acquisition (0020,1002) prescribes; series without
+    that attribute are not judged short. A gap is a missing InstanceNumber
+    (0020,0013) between the lowest and highest number in a series. Gaps can
+    indicate missing slices, but not every vendor numbers slices sequentially.
+    """
+    counts: dict[str, int] = {}
+    prescribed: dict[str, int] = {}
+    descriptions: dict[str, str] = {}
+    instance_numbers: dict[str, set[int]] = {}
+    for path in source_folder.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            dataset = pydicom.dcmread(path, stop_before_pixels=True, force=True)
+        except Exception:  # Non-DICOM files, such as JSON sidecars, are not series members.
+            continue
+        series_uid = str(getattr(dataset, "SeriesInstanceUID", ""))
+        if not series_uid:
+            continue
+        counts[series_uid] = counts.get(series_uid, 0) + 1
+        descriptions.setdefault(
+            series_uid, str(getattr(dataset, "SeriesDescription", "")) or series_uid
+        )
+        images = getattr(dataset, "ImagesInAcquisition", None)
+        if images not in (None, ""):
+            prescribed[series_uid] = max(prescribed.get(series_uid, 0), int(images))
+        try:
+            instance_numbers.setdefault(series_uid, set()).add(int(dataset.InstanceNumber))
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+    short_series = tuple(
+        sorted(
+            {
+                descriptions[series_uid]
+                for series_uid, expected in prescribed.items()
+                if counts[series_uid] < expected
+            }
+        )
+    )
+    gap_findings = []
+    for series_uid, numbers in instance_numbers.items():
+        if len(numbers) < 2:
+            continue
+        missing = set(range(min(numbers), max(numbers) + 1)) - numbers
+        if missing:
+            gap_findings.append(
+                f"{descriptions[series_uid]}: {len(missing)} InstanceNumber value(s) "
+                f"missing between {min(numbers)} and {max(numbers)}"
+            )
+    return short_series, tuple(sorted(gap_findings))
+
+
 def convert_and_copy(
-    job: ConversionJob, dcm2bids_executable: str
+    job: ConversionJob,
+    dcm2bids_executable: str,
+    acknowledged: set[str],
+    excluded_series: set[str],
 ) -> ConversionResult:
-    """Stage, convert, inventory, and merge one mapped session."""
+    """Stage, convert, inventory, and merge one mapped session.
+
+    acknowledged holds modalities the user marked "<MODALITY> image incomplete"
+    or that have a suspected series; a missing modality in that set does not
+    leave the session partial. excluded_series holds series numbers whose ZIPs
+    are left out of the local copy.
+    """
     source_folder = job.source_directory / job.original_folder
     if job.notes:
         print(
@@ -419,6 +544,9 @@ def convert_and_copy(
         )
 
     raw_modalities: tuple[str, ...] = ()
+    incomplete_series: tuple[str, ...] = ()
+    slice_gaps: tuple[str, ...] = ()
+    dcm2bids_log = ""
     files_copied = 0
     files_skipped_same_size = 0
     error_message = ""
@@ -439,12 +567,38 @@ def convert_and_copy(
             staged_source.parent.mkdir(parents=True)
 
             print(f"Copying source data to local storage: {source_folder}")
-            shutil.copytree(source_folder, staged_source, copy_function=shutil.copy2)
+            skipped_archives: list[str] = []
+
+            def ignore_suspected_archives(_directory: str, names: list[str]) -> list[str]:
+                ignored = [
+                    name
+                    for name in names
+                    if name.lower().endswith(".zip")
+                    and archive_series_number(Path(name).stem) in excluded_series
+                ]
+                skipped_archives.extend(ignored)
+                return ignored
+
+            shutil.copytree(
+                source_folder,
+                staged_source,
+                copy_function=shutil.copy2,
+                ignore=ignore_suspected_archives,
+            )
+            if skipped_archives:
+                print(
+                    "Skipping ZIP(s) marked in images_suspected_incomplete: "
+                    + ", ".join(sorted(skipped_archives))
+                )
 
             archive_count = extract_all_archives(staged_source)
             raw_modalities = detect_raw_modalities(staged_source)
             print(f"Extracted {archive_count} ZIP archive(s).")
             print(f"Raw modalities identified from names: {', '.join(raw_modalities) or 'none'}")
+            incomplete_series, slice_gaps = inspect_dicom_series(staged_source)
+            print(f"Incomplete DICOM series: {'; '.join(incomplete_series) or 'none'}")
+            if slice_gaps:
+                print(f"DICOM slice gaps: {'; '.join(slice_gaps)}")
 
             local_bids_output = work_directory / "bids-output"
             local_bids_output.mkdir()
@@ -461,8 +615,23 @@ def convert_and_copy(
                 "-o",
                 str(local_bids_output),
             ]
-            print(f"Running dcm2bids for {job.subject}/{job.session}.")
-            subprocess.run(command, check=True)
+            ARCHIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            archive_log = ARCHIVE_LOG_DIR / (
+                f"{job.subject}_{job.session}_{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+            )
+            dcm2bids_log = str(archive_log)
+            print(f"Running dcm2bids for {job.subject}/{job.session}. Log: {archive_log}")
+            with archive_log.open("w", encoding="utf-8") as output:
+                output.write(
+                    f"Source: {source_folder}\n"
+                    f"Raw modalities: {', '.join(raw_modalities) or 'none'}\n"
+                    f"Incomplete DICOM series: {'; '.join(incomplete_series) or 'none'}\n"
+                    f"DICOM slice gaps: {'; '.join(slice_gaps) or 'none'}\n\n"
+                )
+                output.flush()
+                subprocess.run(
+                    command, check=True, stdout=output, stderr=subprocess.STDOUT
+                )
 
             converted_session = local_bids_output / job.subject / job.session
             if not converted_session.is_dir() or not any(converted_session.iterdir()):
@@ -505,7 +674,10 @@ def convert_and_copy(
         missing_modalities = sorted(
             set(raw_modalities) - set(destination_modalities)
         )
-        status = "converted"
+        unexplained = [
+            modality for modality in missing_modalities if modality.upper() not in acknowledged
+        ]
+        status = "partial" if unexplained else "converted"
         print(
             f"Destination modalities present: "
             f"{', '.join(destination_modalities) or 'none'}"
@@ -522,63 +694,119 @@ def convert_and_copy(
         files_copied=files_copied,
         files_skipped_same_size=files_skipped_same_size,
         error=error_message,
+        incomplete_series=incomplete_series,
+        dcm2bids_log=dcm2bids_log,
     )
 
 
-def append_conversion_log(job: ConversionJob, result: ConversionResult) -> None:
-    """Append one completed attempt to the persistent CSV run log."""
-    missing_modalities = sorted(
-        set(result.raw_modalities) - set(result.destination_modalities)
-    )
-    log_exists = LOG_FILE.exists() and LOG_FILE.stat().st_size > 0
-    needs_separator = False
-    if log_exists:
-        with LOG_FILE.open("rb") as log_file:
-            log_file.seek(-1, 2)
-            needs_separator = log_file.read(1) not in {b"\n", b"\r"}
+def read_conversion_log() -> tuple[list[str], dict[tuple[str, str], dict[str, str]]]:
+    """Load the run log keyed by subject/session, creating a schema if absent.
 
-    with LOG_FILE.open("a", newline="", encoding="utf-8") as log_file:
-        if needs_separator:
-            log_file.write("\n")
-        writer = csv.DictWriter(log_file, fieldnames=LOG_COLUMNS)
-        if not log_exists:
-            writer.writeheader()
-        writer.writerow(
-            {
-                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                "original_folder": job.original_folder,
-                "subject": job.subject,
-                "session": job.session,
-                "status": result.status,
-                "raw_modalities": ";".join(result.raw_modalities),
-                "destination_modalities": ";".join(result.destination_modalities),
-                "raw_modalities_missing_from_destination": ";".join(missing_modalities),
-                "files_copied": result.files_copied,
-                "files_skipped_same_size": result.files_skipped_same_size,
-                "error": result.error,
-            }
-        )
-        log_file.flush()
+    If a subject/session appears more than once, the most recent row is kept
+    and any distinct user notes from earlier rows are joined onto it.
+    """
+    if not LOG_FILE.exists() or LOG_FILE.stat().st_size == 0:
+        return [*LOG_COLUMNS, USER_NOTES_COLUMN], {}
 
-
-def load_successful_targets(log_file: Path) -> set[tuple[str, str]]:
-    """Return BIDS subject/session targets with a prior successful conversion."""
-    if not log_file.exists():
-        return set()
-
-    with log_file.open("r", newline="", encoding="utf-8-sig") as existing_log:
-        reader = csv.DictReader(existing_log)
-        required_columns = {"status", "subject", "session"}
-        missing_columns = required_columns - set(reader.fieldnames or [])
+    with LOG_FILE.open("r", newline="", encoding="utf-8-sig") as log_file:
+        reader = csv.DictReader(log_file)
+        fieldnames = list(reader.fieldnames or [])
+        missing_columns = {"subject", "session", "status"} - set(fieldnames)
         if missing_columns:
             missing = ", ".join(sorted(missing_columns))
             raise ValueError(f"Conversion log is missing required columns: {missing}")
 
-        return {
-            ((row.get("subject") or "").strip(), (row.get("session") or "").strip())
-            for row in reader
-            if (row.get("status") or "").strip() == "converted"
-        }
+        # Logs written before the rename carry the old timestamp_utc header.
+        legacy_timestamp = "timestamp_utc" in fieldnames and "date_last_modified" not in fieldnames
+        if legacy_timestamp:
+            fieldnames[fieldnames.index("timestamp_utc")] = "date_last_modified"
+
+        rows: dict[tuple[str, str], dict[str, str]] = {}
+        collapsed = 0
+        for row in reader:
+            if legacy_timestamp:
+                row["date_last_modified"] = row.pop("timestamp_utc", "")
+            key = ((row.get("subject") or "").strip(), (row.get("session") or "").strip())
+            if key in rows:
+                collapsed += 1
+                earlier_notes = rows[key].get(USER_NOTES_COLUMN) or ""
+                later_notes = row.get(USER_NOTES_COLUMN) or ""
+                row[USER_NOTES_COLUMN] = " | ".join(
+                    dict.fromkeys(note for note in (earlier_notes, later_notes) if note.strip())
+                )
+            rows[key] = row
+
+    fieldnames += [column for column in LOG_COLUMNS if column not in fieldnames]
+    if USER_NOTES_COLUMN not in fieldnames:
+        fieldnames.append(USER_NOTES_COLUMN)
+    if collapsed:
+        print(f"Conversion log: collapsed {collapsed} duplicate subject/session row(s).")
+    return fieldnames, rows
+
+
+def write_conversion_log(
+    fieldnames: list[str], rows: dict[tuple[str, str], dict[str, str]]
+) -> None:
+    """Rewrite the log atomically, preserving columns the script does not own."""
+    temporary_log = LOG_FILE.with_name(LOG_FILE.name + ".tmp")
+    with temporary_log.open("w", newline="", encoding="utf-8") as log_file:
+        writer = csv.DictWriter(log_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows.values())
+    os.replace(temporary_log, LOG_FILE)
+
+
+def record_session_state(
+    rows: dict[tuple[str, str], dict[str, str]],
+    fieldnames: list[str],
+    job: ConversionJob,
+    result: ConversionResult,
+) -> None:
+    """Update one subject/session row with the latest attempt and dataset state.
+
+    Skipped sessions leave the attempt fields alone and only refresh the
+    destination-derived columns. The date is updated only when files were
+    written to the destination. The user notes column is never modified.
+    """
+    key = (job.subject, job.session)
+    row = rows.setdefault(key, {name: "" for name in fieldnames})
+    row["subject"] = job.subject
+    row["session"] = job.session
+
+    if result.files_copied > 0:
+        row["date_last_modified"] = datetime.now(timezone.utc).isoformat()
+
+    if not result.status.startswith("skipped_"):
+        raw_modalities = result.raw_modalities or tuple(
+            modality
+            for modality in (row.get("raw_modalities") or "").split(";")
+            if modality
+        )
+        row.update(
+            {
+                "original_folder": job.original_folder,
+                "status": result.status,
+                "raw_modalities": ";".join(raw_modalities),
+                "files_copied": str(result.files_copied),
+                "files_skipped_same_size": str(result.files_skipped_same_size),
+                "error": result.error,
+                "last_attempt_utc": datetime.now(timezone.utc).isoformat(),
+                "attempts": str(int(row.get("attempts") or 0) + 1),
+                "incomplete_series": ";".join(result.incomplete_series),
+                "dcm2bids_log": result.dcm2bids_log,
+            }
+        )
+
+    raw_modalities = [
+        modality for modality in (row.get("raw_modalities") or "").split(";") if modality
+    ]
+    destination_modalities = detect_bids_modalities(DESTINATION / job.subject / job.session)
+    row["destination_modalities"] = ";".join(destination_modalities)
+    row["raw_modalities_missing_from_destination"] = ";".join(
+        sorted(set(raw_modalities) - set(destination_modalities))
+    )
+    rows[key] = row
+
 
 
 def has_nifti_output(job: ConversionJob) -> bool:
@@ -593,42 +821,353 @@ def has_nifti_output(job: ConversionJob) -> bool:
     )
 
 
+def acknowledged_modalities(note: str) -> set[str]:
+    """Return modalities the user marked as "<MODALITY> image incomplete"."""
+    return {match.upper() for match in INCOMPLETE_NOTE_PATTERN.findall(note or "")}
+
+
+def parse_suspected_series(text: str) -> list[tuple[str, str]]:
+    """Parse "<modality> series <number>" entries into (MODALITY, number) pairs.
+
+    The modality is the first word, so "DWI b900 series 5" yields ("DWI", "5").
+    """
+    entries = []
+    for part in (text or "").split(","):
+        match = SUSPECTED_ENTRY_PATTERN.match(part)
+        if match:
+            entries.append((match.group(1).split()[0].upper(), str(int(match.group(2)))))
+    return entries
+
+
+def archive_series_number(stem: str) -> str | None:
+    """Return the series number an image archive belongs to.
+
+    Archives are named "<series>-<description>". ORIG_ duplicates are named
+    "<series>10-ORIG_<description>" (e.g. 310-ORIG_ belongs to series 3).
+    """
+    match = re.match(r"(\d+)-", stem)
+    if match is None:
+        return None
+    number = int(match.group(1))
+    if "ORIG_" in stem and number >= 100:
+        return str(number // 100)
+    return str(number)
+
+
+def suspected_series_numbers(row: dict[str, str]) -> set[str]:
+    """Series numbers the user or a --report run marked as incomplete."""
+    return {number for _, number in parse_suspected_series(row.get(SUSPECTED_COLUMN) or "")}
+
+
+def acknowledged_for_row(row: dict[str, str]) -> set[str]:
+    """Modalities excused from retry: noted as incomplete, or with a suspected series."""
+    suspected = {modality for modality, _ in parse_suspected_series(row.get(SUSPECTED_COLUMN) or "")}
+    return acknowledged_modalities(row.get(USER_NOTES_COLUMN) or "") | suspected
+
+
+def unacknowledged_missing(row: dict[str, str]) -> list[str]:
+    """List raw modalities missing from the destination with no user note."""
+    acknowledged = acknowledged_for_row(row)
+    missing = [
+        modality.strip()
+        for modality in (row.get("raw_modalities_missing_from_destination") or "").split(";")
+        if modality.strip()
+    ]
+    return [modality for modality in missing if modality.upper() not in acknowledged]
+
+
 def is_already_converted(
-    job: ConversionJob, successful_targets: set[tuple[str, str]]
+    job: ConversionJob,
+    successful_targets: set[tuple[str, str]],
+    log_rows: dict[tuple[str, str], dict[str, str]],
 ) -> bool:
-    """Return whether a prior successful log entry still has NIfTI output."""
+    """Return whether a prior successful log entry still needs no reconversion."""
+    key = (job.subject, job.session)
     return (
-        (job.subject, job.session) in successful_targets
+        key in successful_targets
         and has_nifti_output(job)
+        and not unacknowledged_missing(log_rows.get(key, {}))
     )
 
 
-def skipped_result(job: ConversionJob, duplicate_row: bool) -> ConversionResult:
-    """Create a logged result explaining why an already-converted row was skipped."""
-    if duplicate_row:
-        status = "skipped_duplicate_mapping"
-        note = (
-            "Not converted: this BIDS subject/session is a duplicate target in "
-            "the study-code mapping CSV, and a successful conversion already exists."
-        )
-    else:
-        status = "skipped_already_converted"
-        note = (
-            "Not converted: a successful conversion is already logged for this "
-            "BIDS subject/session and its NIfTI output still exists."
-        )
-    destination_modalities = detect_bids_modalities(
-        DESTINATION / job.subject / job.session
+def skipped_result(job: ConversionJob) -> ConversionResult:
+    """Describe a session that is not reconverted, for console output only."""
+    status = "skipped_already_converted"
+    print(
+        f"{status}: {job.subject}/{job.session}. Not converted: a successful "
+        "conversion is already logged for this BIDS subject/session and its "
+        "NIfTI output still exists."
     )
-    print(f"{status}: {job.subject}/{job.session}. {note}")
     return ConversionResult(
         status=status,
         raw_modalities=(),
-        destination_modalities=destination_modalities,
+        destination_modalities=(),
         files_copied=0,
         files_skipped_same_size=0,
-        error=note,
     )
+
+
+def print_report(rows: dict[tuple[str, str], dict[str, str]]) -> None:
+    """Print sessions that are partial, failed, or have incomplete DICOM series."""
+    attention = [
+        row
+        for row in rows.values()
+        if (row.get("status") or "").strip() in {"partial", "failed"}
+        or (row.get("incomplete_series") or "").strip()
+    ]
+    attention.sort(key=lambda row: ((row.get("subject") or ""), (row.get("session") or "")))
+    print(f"Sessions needing attention: {len(attention)}")
+    for row in attention:
+        print()
+        print(
+            f"{row.get('subject')}/{row.get('session')}: status={row.get('status')}, "
+            f"attempts={row.get('attempts') or 0}, "
+            f"last attempt={row.get('last_attempt_utc') or 'never'}"
+        )
+        print(
+            "  Missing from destination: "
+            f"{row.get('raw_modalities_missing_from_destination') or 'none'}"
+        )
+        print(
+            "  Incomplete DICOM series: "
+            f"{(row.get('incomplete_series') or 'none').replace(';', '; ')}"
+        )
+        if row.get(SUSPECTED_COLUMN):
+            print(f"  Marked incomplete in images_suspected_incomplete: {row[SUSPECTED_COLUMN]}")
+        if row.get("error"):
+            print(f"  Error: {row['error']}")
+        if row.get("dcm2bids_log"):
+            print(f"  dcm2bids log: {row['dcm2bids_log']}")
+
+
+def inspect_source_folder(
+    source_folder: Path, modalities: set[str], excluded_series: set[str]
+) -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    """Copy the ZIPs for the given modalities locally, extract them, and inspect each one.
+
+    An empty modalities set selects every ZIP. ZIPs whose series is already in
+    excluded_series are not copied. Returns (archive_stem, short_series,
+    slice_gaps) for every copied archive. The source on the volume is only read.
+    Copying first avoids many small reads over SMB, and the temporary copy is
+    removed when the check finishes.
+    """
+    selected = [
+        archive
+        for archive in find_zip_archives(source_folder)
+        if (not modalities or modalities & set(modalities_from_names([archive.stem])))
+        and archive_series_number(archive.stem) not in excluded_series
+    ]
+    with tempfile.TemporaryDirectory(
+        prefix="pdp-report-", dir=LOCAL_WORKSPACE
+    ) as temporary_directory:
+        staged_source = Path(temporary_directory) / source_folder.name
+        staged_source.mkdir(parents=True)
+        for archive in selected:
+            staged_archive = staged_source / archive.relative_to(source_folder)
+            staged_archive.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(archive, staged_archive)
+        extract_all_archives(staged_source)
+        extraction_root = staged_source / "_unzipped_archives"
+        if not extraction_root.is_dir():
+            return []
+        findings = []
+        for extracted in sorted(extraction_root.iterdir()):
+            # Extraction folders are named NNNN_<archive stem>.
+            short_series, slice_gaps = inspect_dicom_series(extracted)
+            findings.append((extracted.name.split("_", 1)[1], short_series, slice_gaps))
+        return findings
+
+
+def flag_archive_in_log(row: dict[str, str], stem: str) -> tuple[bool, str]:
+    """Add "<MODALITY> series <N>" for an archive with errors to the session's log row.
+
+    Existing entries are kept and the new one is appended after a comma.
+    Returns (row_changed, note_for_terminal).
+    """
+    labels = modalities_from_names([stem])
+    number = archive_series_number(stem)
+    if not labels or number is None:
+        return False, "<--- not added to images_suspected_incomplete: no modality label or series number in name"
+    modality = labels[0]
+    existing = (row.get(SUSPECTED_COLUMN) or "").strip()
+    if (modality.upper(), number) in parse_suspected_series(existing):
+        return False, "<--- already listed in images_suspected_incomplete"
+    row[SUSPECTED_COLUMN] = f"{existing}, {modality} series {number}" if existing else f"{modality} series {number}"
+    return True, "<--- note added to images_suspected_incomplete in conversion log"
+
+
+def print_dicom_findings(
+    jobs: list[ConversionJob],
+    rows: dict[tuple[str, str], dict[str, str]],
+    fieldnames: list[str],
+) -> list[tuple[str, str, str, bool, str]]:
+    """Report DICOM shortfalls for sessions that need attention.
+
+    Sessions that are partial or failed, or that have a missing modality without
+    a note, are rescanned. Only ZIPs whose names match their recorded missing
+    modalities are copied locally and unzipped. ZIPs already marked in
+    images_suspected_incomplete are not re-checked. Other sessions reuse the
+    incomplete-series list recorded in the log by their last conversion.
+
+    ZIPs with errors are added to images_suspected_incomplete and the log is
+    rewritten once at the end if anything changed.
+
+    Returns (subject, session, archive_stem, has_errors, log_note) for each ZIP
+    that was opened during the rescan.
+    """
+    checked: list[tuple[str, str, str, bool, str]] = []
+    log_changed = False
+    print()
+    print("DICOM findings:")
+    candidates = [
+        job
+        for job in sorted(jobs, key=lambda job: (job.subject, job.session))
+        if (job.subject, job.session) in rows
+        and (
+            (rows[(job.subject, job.session)].get("status") or "").strip() in {"partial", "failed"}
+            or unacknowledged_missing(rows[(job.subject, job.session)])
+        )
+    ]
+    flagged = 0
+    for job in sorted(jobs, key=lambda job: (job.subject, job.session)):
+        row = rows.get((job.subject, job.session))
+        if row is None or job in candidates:
+            continue
+        logged = [series for series in (row.get("incomplete_series") or "").split(";") if series]
+        suspected = [entry for entry in (row.get(SUSPECTED_COLUMN) or "").split(",") if entry.strip()]
+        if logged or suspected:
+            flagged += 1
+            print(f"{job.subject}/{job.session} (from log):")
+            for series in logged:
+                print(f"  Short series (fewer images than prescribed): {series}")
+            for entry in suspected:
+                print(f"  Marked incomplete in images_suspected_incomplete: {entry.strip()}")
+
+    print(f"Rescanning {len(candidates)} session(s) with partial/failed status or missing modalities.")
+    print("Only ZIPs for each session's missing modalities are copied locally and unzipped.")
+    unreachable = 0
+    for index, job in enumerate(candidates, start=1):
+        source = job.source_directory / job.original_folder
+        print(f"  [{index}/{len(candidates)}] {job.subject}/{job.session}", flush=True)
+        if not source.is_dir():
+            unreachable += 1
+            print("    Source folder not reachable.")
+            continue
+        row = rows[(job.subject, job.session)]
+        modalities = {
+            modality.strip().upper()
+            for modality in (row.get("raw_modalities_missing_from_destination") or "").split(";")
+            if modality.strip()
+        }
+        excluded = suspected_series_numbers(row)
+        print(
+            "    Copying ZIPs for: "
+            + (", ".join(sorted(modalities)) if modalities else "all (no missing modalities recorded)")
+        )
+        try:
+            marked = [
+                archive.name
+                for archive in find_zip_archives(source)
+                if archive_series_number(archive.stem) in excluded
+            ]
+            for name in marked:
+                print(f"    {name}: marked incomplete in images_suspected_incomplete; not re-checked")
+            archives = inspect_source_folder(source, modalities, excluded)
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            unreachable += 1
+            print(f"    Could not inspect source folder: {error}")
+            continue
+        session_flagged = False
+        for stem, short_series, slice_gaps in archives:
+            has_errors = bool(short_series or slice_gaps)
+            note = ""
+            for series in short_series:
+                print(f"    {stem}: short series (fewer images than prescribed): {series}")
+            for gap in slice_gaps:
+                print(f"    {stem}: possible missing slices: {gap}")
+            if has_errors:
+                session_flagged = True
+                changed, note = flag_archive_in_log(row, stem)
+                log_changed = log_changed or changed
+                print(f"    {stem}.zip {note}")
+            else:
+                print(f"    {stem}: no short series or slice gaps detected")
+            checked.append((job.subject, job.session, stem, has_errors, note))
+        if session_flagged:
+            flagged += 1
+    if log_changed:
+        try:
+            write_conversion_log(fieldnames, rows)
+            print("Conversion log updated: images_suspected_incomplete.")
+        except OSError as error:
+            print(f"Could not write conversion log {LOG_FILE}: {error}", file=sys.stderr)
+    print(
+        f"DICOM findings: {flagged} session(s) flagged; "
+        f"{unreachable} candidate source folder(s) could not be checked."
+    )
+    return checked
+
+
+def print_modality_summary(
+    jobs: list[ConversionJob], checked: list[tuple[str, str, str, bool, str]]
+) -> None:
+    """Count ZIP image datasets per modality and how many were found to have errors.
+
+    ZIP names are listed in each mapped session folder without opening the
+    archives. Only ZIPs opened by print_dicom_findings can have an error status.
+    """
+    inspected = {
+        (subject, session, stem): has_errors
+        for subject, session, stem, has_errors, _ in checked
+    }
+    totals = {
+        modality: {"zips": 0, "orig": 0, "checked": 0, "errors": 0}
+        for modality in RAW_MODALITY_LABELS
+    }
+    unlabeled = 0
+    unreachable = 0
+    for job in jobs:
+        folder = job.source_directory / job.original_folder
+        if not folder.is_dir():
+            unreachable += 1
+            continue
+        for archive in sorted(folder.glob("*.zip")):
+            modalities = modalities_from_names([archive.stem])
+            if not modalities:
+                unlabeled += 1
+                continue
+            status = inspected.get((job.subject, job.session, archive.stem))
+            for modality in modalities:
+                counts = totals[modality]
+                counts["zips"] += 1
+                counts["orig"] += "ORIG_" in archive.stem
+                if status is not None:
+                    counts["checked"] += 1
+                    counts["errors"] += status
+
+    print()
+    print("Image datasets (ZIPs) by modality across mapped sessions:")
+    print(f"  {'Modality':<10}{'ZIPs':>7}{'ORIG copies':>13}{'Checked':>9}{'With errors':>13}")
+    for modality, counts in totals.items():
+        print(
+            f"  {modality:<10}{counts['zips']:>7}{counts['orig']:>13}"
+            f"{counts['checked']:>9}{counts['errors']:>13}"
+        )
+    print(f"  ZIPs matching no modality label: {unlabeled}")
+    print(f"  Session source folders not reachable: {unreachable}")
+    print(
+        "  Checked = ZIPs opened in rescanned sessions. ORIG copies are duplicate "
+        "exports of a series, so one series can be counted more than once."
+    )
+    flagged_archives = sorted(
+        (subject, session, f"{stem}.zip", note)
+        for subject, session, stem, has_errors, note in checked
+        if has_errors
+    )
+    print()
+    print(f"ZIPs with errors ({len(flagged_archives)}):")
+    for subject, session, archive_name, note in flagged_archives:
+        print(f"  {subject}/{session}/{archive_name} {note}".rstrip())
 
 
 def main() -> int:
@@ -638,10 +1177,33 @@ def main() -> int:
     try:
         validate_fixed_paths()
         jobs, skipped_sessions = read_jobs(MAPPING_CSV, DESTINATION)
-        successful_targets = load_successful_targets(LOG_FILE)
+        log_fieldnames, log_rows = read_conversion_log()
     except (OSError, ValueError) as error:
         print(f"Preflight failed: {error}", file=sys.stderr)
         return 1
+
+    if arguments.report:
+        print_report(log_rows)
+        checked = print_dicom_findings(jobs, log_rows, log_fieldnames)
+        print_modality_summary(jobs, checked)
+        return 0
+
+    unreachable = sorted(
+        {str(job.source_directory) for job in jobs if not job.source_directory.is_dir()}
+    )
+    if unreachable:
+        print(
+            f"Preflight failed: source directory not reachable: {', '.join(unreachable)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    successful_targets = {
+        key
+        for key, row in log_rows.items()
+        if (row.get("status") or "").strip() in {"converted", "partial"}
+    }
+    successful_targets -= set(arguments.force)
 
     if arguments.limit is not None:
         jobs = jobs[: arguments.limit]
@@ -662,7 +1224,7 @@ def main() -> int:
     missing_sources = [
         job.source_directory / job.original_folder
         for job in jobs
-        if not is_already_converted(job, successful_targets)
+        if not is_already_converted(job, successful_targets, log_rows)
         and not (job.source_directory / job.original_folder).is_dir()
     ]
     for source in missing_sources:
@@ -671,7 +1233,7 @@ def main() -> int:
     prior_output_count = sum(
         1
         for job in jobs
-        if is_already_converted(job, successful_targets)
+        if is_already_converted(job, successful_targets, log_rows)
     )
 
     if arguments.dry_run:
@@ -692,23 +1254,28 @@ def main() -> int:
         return 1
 
     converted_count = 0
+    partial_count = 0
     failed_count = 0
     skipped_count = 0
-    seen_targets: set[tuple[str, str]] = set()
     for index, job in enumerate(jobs, start=1):
         print()
         print(f"[{index}/{len(jobs)}] Processing {job.subject}/{job.session}")
         target = (job.subject, job.session)
-        duplicate_row = target in seen_targets
-        seen_targets.add(target)
 
-        if is_already_converted(job, successful_targets):
-            result = skipped_result(job, duplicate_row)
+        if is_already_converted(job, successful_targets, log_rows):
+            result = skipped_result(job)
         else:
-            result = convert_and_copy(job, dcm2bids_executable)
+            row = log_rows.get(target, {})
+            result = convert_and_copy(
+                job,
+                dcm2bids_executable,
+                acknowledged_for_row(row),
+                suspected_series_numbers(row),
+            )
 
         try:
-            append_conversion_log(job, result)
+            record_session_state(log_rows, log_fieldnames, job, result)
+            write_conversion_log(log_fieldnames, log_rows)
         except OSError as error:
             failed_count += 1
             print(
@@ -721,14 +1288,18 @@ def main() -> int:
             skipped_count += 1
         elif result.status == "failed":
             failed_count += 1
+        elif result.status == "partial":
+            partial_count += 1
+            successful_targets.add(target)
         else:
             converted_count += 1
             successful_targets.add(target)
 
     print()
     print(
-        f"Finished: {converted_count} converted, {failed_count} failed, "
-        f"{skipped_count} already-converted/duplicate row(s) skipped, "
+        f"Finished: {converted_count} converted, {partial_count} partial, "
+        f"{failed_count} failed, "
+        f"{skipped_count} already-converted row(s) skipped, "
         f"{skipped_sessions} ignored mapping row(s) skipped."
     )
     return 1 if failed_count else 0
