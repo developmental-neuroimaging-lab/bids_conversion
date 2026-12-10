@@ -44,9 +44,9 @@ Different-size files are copied over; older files not produced by the new
 conversion are left in place. On reruns, a mapping is skipped when its log row has status converted,
 NIfTI output still exists, and no raw modality is missing without a note. A session whose converted output lacks some raw
 modalities is recorded as partial and is retried on the next run. The only
-exception is a note in the Bryce_followup column containing "<MODALITY> image
-incomplete" for each missing modality (for example, "DWI image incomplete, T2
-image incomplete"). Sessions with noted modalities are skipped once their
+exception is a note in the Bryce_followup column containing "<label> image
+incomplete" for each missing modality (for example, "dwi acq-b900 image
+incomplete, T1w image incomplete"). Sessions with noted modalities are skipped once their
 other modalities are present. Sessions skipped this way do not add log rows, since a skip requires
 an existing converted row. Attempts update their subject/session row in the CSV
 log at LOG_FILE, which is rewritten atomically with all other rows preserved.
@@ -102,17 +102,45 @@ SUBJECT_PATTERN = re.compile(r"sub-[A-Za-z0-9]+\Z")
 SESSION_PATTERN = re.compile(r"ses-[A-Za-z0-9]+\Z")
 IGNORED_SESSION_LABELS = {"dcm2bids-ignore", "ses-unsuccessful"}
 
-RAW_MODALITY_LABELS = {
-    "T1": ("bravo", "t1", "mpnrage"),
-    "T2": ("t2",),
-    "T2star": ("t2*", "t2star", "swan"),
-    "DWI": ("dti", "dwi"),
-    "FMRI": ("fmri", "se_3mm_mb3"),
-    "IHMT": ("ihmt",),
-    "QSM": ("qsm",),
-    "ASL": ("asl",),
-    "MCDESPOT": ("mcdespot",),
-}
+# Modality labels are "<suffix> <entities>" with the datatype dropped and run-
+# entities ignored, e.g. "dwi acq-b900" or "T1w rec-orig". Raw labels come from
+# image archive names and destination labels from NIfTI names, so both use one
+# vocabulary. The display order lists the labels from the 2026 dcm2bids config.
+ASL_LABEL = "asl acq-casl_pcasl"
+SCREEN_SAVE_LABEL = "screensave nuc-1H_voi-acc"
+RAW_LABEL_ORDER = (
+    "T1w",
+    "T1w rec-pure",
+    "T1w rec-orig",
+    "T1w acq-ihmtraw",
+    "T1w acq-sonicdl",
+    "T2w",
+    "T2w rec-orig",
+    "T2starw rec-orig",
+    "T2starw rec-filtered",
+    "T2starw part-phase",
+    "TB1map",
+    "MTRmap acq-ihmt_rec-mtr",
+    "MTRmap acq-ihmt_rec-ihmtr",
+    "qMT acq-ihmt_rec-qmt",
+    "qihMT acq-ihmt_rec-qihmt",
+    "bold task-rest",
+    "bold task-rest_acq-se3mm",
+    "dwi acq-rpe",
+    "dwi acq-b700",
+    "dwi acq-b900",
+    "dwi acq-b2000",
+    "dwi acq-b3000_rec-gecorr",
+    "dwi acq-b3000_rec-orig",
+    "dwi acq-multishell_rec-gecorr",
+    "dwi acq-multishell_rec-orig",
+    ASL_LABEL,
+    "asl rec-cbf",
+    SCREEN_SAVE_LABEL,
+)
+# Entities that differ only by ORIG_ duplicates or gecorr re-reconstructions.
+# They are dropped when matching a missing label against a user note.
+DUPLICATE_RECON_ENTITIES = {"rec-orig", "rec-gecorr"}
 
 LOG_COLUMNS = (
     "date_last_modified",
@@ -134,8 +162,8 @@ LOG_COLUMNS = (
 )
 # Manually maintained by the user. The script preserves this column and never writes it.
 USER_NOTES_COLUMN = "Bryce_followup"
-INCOMPLETE_NOTE_PATTERN = re.compile(r"([A-Za-z0-9*]+)\s+image\s+incomplete", re.IGNORECASE)
-# Written by the script (and by hand). Entries look like "DWI series 5", comma-separated.
+INCOMPLETE_NOTE_PATTERN = re.compile(r"^\s*(.+?)\s+image\s+incomplete\s*$", re.IGNORECASE)
+# Written by the script (and by hand). Entries look like "dwi acq-b900 series 5", comma-separated.
 SUSPECTED_COLUMN = "images_suspected_incomplete"
 SUSPECTED_ENTRY_PATTERN = re.compile(r"^\s*(.+?)\s+series\s+(\d+)\s*$", re.IGNORECASE)
 
@@ -353,85 +381,174 @@ def extract_all_archives(staged_source: Path) -> int:
         archive_path.unlink()
 
 
-def modalities_from_names(names: Iterable[str]) -> tuple[str, ...]:
-    """Infer raw modalities from names using RAW_MODALITY_LABELS."""
-    path_labels = [name.casefold() for name in names]
-    detected = []
-    for modality, labels in RAW_MODALITY_LABELS.items():
-        if modality == "T2":
-            found = any(
-                "t2" in name
-                and "t2star" not in name
-                and "t2*" not in name
-                for name in path_labels
-            )
-        else:
-            found = any(label in name for label in labels for name in path_labels)
-        if found:
-            detected.append(modality)
-    return tuple(detected)
+def raw_label_from_stem(stem: str) -> str | None:
+    """Return the modality label for one image archive name, or None if unconfigured.
+
+    Names are "<series>-<description>", and ORIG_ duplicates share the
+    description of their series. Screen Save is only returned here by name;
+    session_raw_labels applies the PROBE pairing rule.
+    """
+    name = re.sub(r"^\d+-", "", stem)
+    orig = name.startswith("ORIG_")
+    if name.startswith(("SOURCE_", "._", ".DS")):
+        return None
+    if "Screen_Save" in name or "screen_save" in name:
+        return SCREEN_SAVE_LABEL
+    if "IHMT_RAGE" in name:
+        if name.endswith("_MTR"):
+            return "MTRmap acq-ihmt_rec-mtr"
+        if name.endswith("_IHMTR"):
+            return "MTRmap acq-ihmt_rec-ihmtr"
+        if name.endswith("_qMT"):
+            return "qMT acq-ihmt_rec-qmt"
+        if name.endswith("_qIHMT"):
+            return "qihMT acq-ihmt_rec-qihmt"
+        return "T1w acq-ihmtraw"
+    if "MPRAGE_DLS" in name:
+        return "T1w acq-sonicdl"
+    if name.startswith("ORIG_MODIFIED_T1"):
+        return "T1w rec-orig"
+    if name.startswith("PUMODIFIED_T1"):
+        return "T1w rec-pure"
+    if name.startswith("MODIFIED_T1"):
+        return "T1w"
+    if "Ax_T2_Anatomical_SPGR" in name:
+        return "T2w"
+    if name.startswith("ORIG_AXIAL_T2_FSE"):
+        return "T2w rec-orig"
+    if "Ax_T2__Phase_ART" in name or "Ax_T2*Phase" in name:
+        return "T2starw part-phase"
+    if "BRAVO" in name and "Ax" in name:
+        return "T1w rec-orig" if orig else "T1w rec-pure"
+    if "FILT_PHA" in name and "SWAN" in name:
+        return "T2starw part-phase"
+    if "SWAN" in name:
+        return "T2starw rec-orig" if orig else "T2starw rec-filtered"
+    if "SAG_B1map" in name:
+        return "TB1map"
+    if name.startswith("fMRI_RESTING_STATE"):
+        return "bold task-rest"
+    if name.startswith("SE_3MM_MB3_TR11"):
+        return "bold task-rest_acq-se3mm"
+    if "SSE_DTI" in name or "SSEDTI" in name or "REV_POL" in name or "HARDI_HB" in name:
+        if "REV_POL" in name or ("SSEDTI" in name and "RPE" in name):
+            return "dwi acq-rpe"
+        if "SSE_DTI" in name:
+            for b_value, label in (("b900", "dwi acq-b900"), ("b2000", "dwi acq-b2000"), ("b0700", "dwi acq-b700")):
+                if b_value in name:
+                    return label
+            return None
+        if "Multishell" in name:
+            return "dwi acq-multishell_rec-orig" if orig else "dwi acq-multishell_rec-gecorr"
+        if "b3000" in name:
+            return "dwi acq-b3000_rec-orig" if orig else "dwi acq-b3000_rec-gecorr"
+        return None
+    if "3D_ASL" in name:
+        return ASL_LABEL
+    if "CBF" in name or "Cerebral_Blood_Flow" in name:
+        return "asl rec-cbf"
+    return None
+
+
+def screen_save_pairs(stems: Iterable[str]) -> list[tuple[int, int]]:
+    """Return (PROBE counter, Screen Save counter) pairs for one session.
+
+    Follows pdp_copy_pfiles_raw_to_sourcedata: PROBE counter N pairs with a
+    single archive N+20000, and Screen Save 20002 is always excluded.
+    """
+    by_counter: dict[int, list[str]] = {}
+    for stem in stems:
+        match = re.match(r"(\d+)-", stem)
+        if match:
+            by_counter.setdefault(int(match.group(1)), []).append(stem)
+    pairs = []
+    for counter, names in by_counter.items():
+        if counter >= 20000 or not any("probe" in name.casefold() for name in names):
+            continue
+        target = counter + 20000
+        if target != 20002 and len(by_counter.get(target, [])) == 1:
+            pairs.append((counter, target))
+    return pairs
+
+
+def session_raw_labels(stems: Iterable[str]) -> tuple[str, ...]:
+    """Return the sorted raw labels for one session's image archive names."""
+    stems = list(stems)
+    labels = {
+        label
+        for label in (raw_label_from_stem(stem) for stem in stems)
+        if label and label != SCREEN_SAVE_LABEL
+    }
+    if screen_save_pairs(stems):
+        labels.add(SCREEN_SAVE_LABEL)
+    return tuple(sorted(labels, key=label_sort_key))
+
+
+def archive_label(stem: str, session_stems: Iterable[str]) -> str | None:
+    """Return one archive's label, applying the session-level Screen Save pairing."""
+    label = raw_label_from_stem(stem)
+    if label:
+        return label
+    counter = re.match(r"(\d+)-", stem)
+    if counter and int(counter.group(1)) in {target for _, target in screen_save_pairs(session_stems)}:
+        return SCREEN_SAVE_LABEL
+    return None
+
+
+def label_sort_key(label: str) -> tuple[int, str]:
+    """Sort known labels in RAW_LABEL_ORDER, then any others alphabetically."""
+    if label in RAW_LABEL_ORDER:
+        return (RAW_LABEL_ORDER.index(label), label)
+    return (len(RAW_LABEL_ORDER), label)
 
 
 def detect_raw_modalities(staged_source: Path) -> tuple[str, ...]:
-    """Infer raw modalities from archive and extracted path names.
+    """Infer raw modality labels from the archives extracted for one session.
 
-    This deliberately follows the existing modality checker's name-pattern
-    approach. It does not inspect DICOM headers, so folders/archives whose
-    names contain no modality label may not be identified.
+    Extraction folders are named NNNN_<archive stem>, so the leading counter is
+    removed to recover each archive's original name.
     """
-    return modalities_from_names(path.name for path in staged_source.rglob("*"))
+    extraction_root = staged_source / "_unzipped_archives"
+    if not extraction_root.is_dir():
+        return ()
+    stems = [re.sub(r"^\d{4}_", "", path.name) for path in extraction_root.iterdir()]
+    return session_raw_labels(stems)
 
 
-def detect_bids_modalities(session_directory: Path) -> tuple[str, ...]:
-    """Identify modalities from NIfTI files present in a BIDS session folder."""
+def destination_label(nifti_path: Path) -> str:
+    """Return the modality label for one NIfTI file in a BIDS session.
+
+    The label is the suffix plus entities in file order, with run- entities
+    dropped, because dcm2bids adds run- only when a type repeats in a session.
+    """
+    name = nifti_path.name
+    stem = name[: -len(".nii.gz")] if name.endswith(".nii.gz") else name[: -len(".nii")]
+    parts = stem.split("_")
+    suffix = parts[-1]
+    entities = [part for part in parts[2:-1] if not part.startswith("run-")]
+    if suffix == "asl":
+        if any(entity.startswith(("acq-casl", "acq-pcasl")) for entity in entities):
+            return ASL_LABEL
+        if "rec-cbf" in entities:
+            return "asl rec-cbf"
+    return " ".join(filter(None, [suffix, "_".join(entities)]))
+
+
+def destination_labels(session_directory: Path) -> tuple[str, ...]:
+    """Return the sorted destination modality labels present in a BIDS session."""
     if not session_directory.is_dir():
         return ()
-
-    nifti_files = [
-        path
-        for path in session_directory.rglob("*")
-        if path.is_file()
-        and (path.name.endswith(".nii") or path.name.endswith(".nii.gz"))
-    ]
-    detected: list[str] = []
-    if any(
-        path.parent.name == "anat" and path.name.endswith("T1w.nii.gz")
-        for path in nifti_files
-    ):
-        detected.append("T1")
-    if any(
-        path.parent.name == "anat" and path.name.endswith("T2w.nii.gz")
-        for path in nifti_files
-    ):
-        detected.append("T2")
-    if any(
-        path.parent.name == "anat" and path.name.endswith("T2starw.nii.gz")
-        for path in nifti_files
-    ):
-        detected.append("T2star")
-    if any(
-        path.parent.name == "dwi" and path.name.endswith("_dwi.nii.gz")
-        for path in nifti_files
-    ):
-        detected.append("DWI")
-    if any(path.parent.name == "func" for path in nifti_files):
-        detected.append("FMRI")
-    if any(
-        path.parent.name == "anat"
-        and any(label in path.name.casefold() for label in ("ihmt", "mtrmap", "qmt"))
-        for path in nifti_files
-    ):
-        detected.append("IHMT")
-    if any("qsm" in path.name.casefold() for path in nifti_files):
-        detected.append("QSM")
-    if any(
-        path.parent.name == "perf" and "_asl" in path.name.casefold()
-        for path in nifti_files
-    ):
-        detected.append("ASL")
-    if any("mcdespot" in path.name.casefold() for path in nifti_files):
-        detected.append("MCDESPOT")
-    return tuple(detected)
+    return tuple(
+        sorted(
+            {
+                destination_label(path)
+                for path in session_directory.rglob("*")
+                if path.is_file()
+                and (path.name.endswith(".nii") or path.name.endswith(".nii.gz"))
+            },
+            key=label_sort_key,
+        )
+    )
 
 
 def merge_files_size_only(source: Path, destination: Path) -> tuple[int, int]:
@@ -662,7 +779,7 @@ def convert_and_copy(
     ) as error:
         error_message = str(error)
 
-    destination_modalities = detect_bids_modalities(destination_session)
+    destination_modalities = destination_labels(destination_session)
     if error_message:
         status = "failed"
         print(
@@ -675,7 +792,7 @@ def convert_and_copy(
             set(raw_modalities) - set(destination_modalities)
         )
         unexplained = [
-            modality for modality in missing_modalities if modality.upper() not in acknowledged
+            modality for modality in missing_modalities if modality_key(modality) not in acknowledged
         ]
         status = "partial" if unexplained else "converted"
         print(
@@ -800,7 +917,7 @@ def record_session_state(
     raw_modalities = [
         modality for modality in (row.get("raw_modalities") or "").split(";") if modality
     ]
-    destination_modalities = detect_bids_modalities(DESTINATION / job.subject / job.session)
+    destination_modalities = destination_labels(DESTINATION / job.subject / job.session)
     row["destination_modalities"] = ";".join(destination_modalities)
     row["raw_modalities_missing_from_destination"] = ";".join(
         sorted(set(raw_modalities) - set(destination_modalities))
@@ -821,21 +938,45 @@ def has_nifti_output(job: ConversionJob) -> bool:
     )
 
 
+def modality_key(label: str) -> str:
+    """Normalize a label so ORIG_ and gecorr copies of one series share a key.
+
+    For example, "dwi acq-multishell_rec-orig" and "dwi acq-multishell_rec-gecorr"
+    both become "dwi acq-multishell".
+    """
+    suffix, _, entities = label.strip().partition(" ")
+    kept = [
+        entity
+        for entity in entities.split("_")
+        if entity and entity not in DUPLICATE_RECON_ENTITIES
+    ]
+    return " ".join(filter(None, [suffix, "_".join(kept)])).casefold()
+
+
 def acknowledged_modalities(note: str) -> set[str]:
-    """Return modalities the user marked as "<MODALITY> image incomplete"."""
-    return {match.upper() for match in INCOMPLETE_NOTE_PATTERN.findall(note or "")}
+    """Return modality keys the user marked as "<modality> image incomplete".
+
+    The note is split on commas, semicolons, and pipes, so several entries can
+    share one cell, e.g. "dwi acq-b900 image incomplete, T2w image incomplete".
+    """
+    keys = set()
+    for part in re.split(r"[,;|]", note or ""):
+        match = INCOMPLETE_NOTE_PATTERN.match(part)
+        if match:
+            keys.add(modality_key(match.group(1)))
+    return keys
 
 
 def parse_suspected_series(text: str) -> list[tuple[str, str]]:
-    """Parse "<modality> series <number>" entries into (MODALITY, number) pairs.
+    """Parse "<modality> series <number>" entries into (modality key, number) pairs.
 
-    The modality is the first word, so "DWI b900 series 5" yields ("DWI", "5").
+    "dwi acq-b900 series 5" yields ("dwi acq-b900", "5").
     """
     entries = []
     for part in (text or "").split(","):
         match = SUSPECTED_ENTRY_PATTERN.match(part)
         if match:
-            entries.append((match.group(1).split()[0].upper(), str(int(match.group(2)))))
+            entries.append((modality_key(match.group(1)), str(int(match.group(2)))))
     return entries
 
 
@@ -873,7 +1014,7 @@ def unacknowledged_missing(row: dict[str, str]) -> list[str]:
         for modality in (row.get("raw_modalities_missing_from_destination") or "").split(";")
         if modality.strip()
     ]
-    return [modality for modality in missing if modality.upper() not in acknowledged]
+    return [modality for modality in missing if modality_key(modality) not in acknowledged]
 
 
 def is_already_converted(
@@ -951,10 +1092,11 @@ def inspect_source_folder(
     Copying first avoids many small reads over SMB, and the temporary copy is
     removed when the check finishes.
     """
+    stems = [archive.stem for archive in find_zip_archives(source_folder)]
     selected = [
         archive
         for archive in find_zip_archives(source_folder)
-        if (not modalities or modalities & set(modalities_from_names([archive.stem])))
+        if (not modalities or modality_key(archive_label(archive.stem, stems) or "") in modalities)
         and archive_series_number(archive.stem) not in excluded_series
     ]
     with tempfile.TemporaryDirectory(
@@ -984,15 +1126,14 @@ def flag_archive_in_log(row: dict[str, str], stem: str) -> tuple[bool, str]:
     Existing entries are kept and the new one is appended after a comma.
     Returns (row_changed, note_for_terminal).
     """
-    labels = modalities_from_names([stem])
+    label = raw_label_from_stem(stem)
     number = archive_series_number(stem)
-    if not labels or number is None:
+    if not label or number is None:
         return False, "<--- not added to images_suspected_incomplete: no modality label or series number in name"
-    modality = labels[0]
     existing = (row.get(SUSPECTED_COLUMN) or "").strip()
-    if (modality.upper(), number) in parse_suspected_series(existing):
+    if (modality_key(label), number) in parse_suspected_series(existing):
         return False, "<--- already listed in images_suspected_incomplete"
-    row[SUSPECTED_COLUMN] = f"{existing}, {modality} series {number}" if existing else f"{modality} series {number}"
+    row[SUSPECTED_COLUMN] = f"{existing}, {label} series {number}" if existing else f"{label} series {number}"
     return True, "<--- note added to images_suspected_incomplete in conversion log"
 
 
@@ -1054,15 +1195,16 @@ def print_dicom_findings(
             print("    Source folder not reachable.")
             continue
         row = rows[(job.subject, job.session)]
-        modalities = {
-            modality.strip().upper()
+        missing_labels = [
+            modality.strip()
             for modality in (row.get("raw_modalities_missing_from_destination") or "").split(";")
             if modality.strip()
-        }
+        ]
+        modalities = {modality_key(modality) for modality in missing_labels}
         excluded = suspected_series_numbers(row)
         print(
             "    Copying ZIPs for: "
-            + (", ".join(sorted(modalities)) if modalities else "all (no missing modalities recorded)")
+            + (", ".join(missing_labels) if missing_labels else "all (no missing modalities recorded)")
         )
         try:
             marked = [
@@ -1121,8 +1263,8 @@ def print_modality_summary(
         for subject, session, stem, has_errors, _ in checked
     }
     totals = {
-        modality: {"zips": 0, "orig": 0, "checked": 0, "errors": 0}
-        for modality in RAW_MODALITY_LABELS
+        label: {"zips": 0, "orig": 0, "checked": 0, "errors": 0}
+        for label in RAW_LABEL_ORDER
     }
     unlabeled = 0
     unreachable = 0
@@ -1131,26 +1273,28 @@ def print_modality_summary(
         if not folder.is_dir():
             unreachable += 1
             continue
-        for archive in sorted(folder.glob("*.zip")):
-            modalities = modalities_from_names([archive.stem])
-            if not modalities:
+        archives = sorted(folder.glob("*.zip"))
+        stems = [archive.stem for archive in archives]
+        for archive in archives:
+            label = archive_label(archive.stem, stems)
+            if not label:
                 unlabeled += 1
                 continue
+            counts = totals.setdefault(label, {"zips": 0, "orig": 0, "checked": 0, "errors": 0})
             status = inspected.get((job.subject, job.session, archive.stem))
-            for modality in modalities:
-                counts = totals[modality]
-                counts["zips"] += 1
-                counts["orig"] += "ORIG_" in archive.stem
-                if status is not None:
-                    counts["checked"] += 1
-                    counts["errors"] += status
+            counts["zips"] += 1
+            counts["orig"] += "ORIG_" in archive.stem
+            if status is not None:
+                counts["checked"] += 1
+                counts["errors"] += status
 
+    width = max([len("Modality"), *(len(label) for label in totals)]) + 2
     print()
     print("Image datasets (ZIPs) by modality across mapped sessions:")
-    print(f"  {'Modality':<10}{'ZIPs':>7}{'ORIG copies':>13}{'Checked':>9}{'With errors':>13}")
-    for modality, counts in totals.items():
+    print(f"  {'Modality':<{width}}{'ZIPs':>7}{'ORIG copies':>13}{'Checked':>9}{'With errors':>13}")
+    for label, counts in sorted(totals.items(), key=lambda item: label_sort_key(item[0])):
         print(
-            f"  {modality:<10}{counts['zips']:>7}{counts['orig']:>13}"
+            f"  {label:<{width}}{counts['zips']:>7}{counts['orig']:>13}"
             f"{counts['checked']:>9}{counts['errors']:>13}"
         )
     print(f"  ZIPs matching no modality label: {unlabeled}")

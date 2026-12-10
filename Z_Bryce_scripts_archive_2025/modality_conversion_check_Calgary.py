@@ -128,13 +128,13 @@ def pull_raw_folder_name(study_name: str, bids_dataset: ParticipantFolder, renam
     logging.debug(f"Looking for match to subject: {bids_sub_filepath}/{bids_ses} in renaming log")
     logging.debug(f"Checking {study_info[study_name].renaming_log_path} for raw and BIDS folder info")
     logging.debug(f"Expecting Subject Folder to be {bids_sub_filepath}") #Probably remove
-    logging.debug(f"Expecting Sorted Folder Name to be {bids_ses}") # Probably remove
+    logging.debug(f"Expecting Session Folder to be {bids_ses}") # Probably remove
 
     # the below command filters renaming_log_contents and returns a filtered DataFrame.
     # hopefully it only has one matching row, but if not the if/else statement below will catch issues.
     matched_row = renaming_log_contents[
         (renaming_log_contents["Subject Folder"] == bids_sub_filepath) &
-        (renaming_log_contents["Sorted Folder Name"] == bids_ses)]
+        (renaming_log_contents["Session Folder"] == bids_ses)]
 
     if not matched_row.empty and matched_row.shape[0] == 1: #shape[0] means the number of rows in filtered DataFrame
         raw_folder_name = matched_row["Original Folder Name"].iloc[0] # This pulls just the value from the filtered DataFrame

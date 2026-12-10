@@ -45,7 +45,7 @@ LOG_CSV = Path("/Volumes/BIDS/CL_PDP_2026-reconvert/code/PDP_Pfiles_to_sourcedat
 
 REQUIRED_COLUMNS = {
     "ExamID", "Original Folder Name", "Source Directory",
-    "Subject Folder", "Sorted Folder Name",
+    "Subject Folder", "Session Folder",
 }
 IGNORED_SESSIONS = {"dcm2bids-ignore", "ses-unsuccessful"}
 SCREEN_SAVE_OFFSET = 20000        # Screen Save counter = PROBE counter + 20000
@@ -107,7 +107,7 @@ def read_rows(path: Path) -> list[Row]:
         rows = [
             Row(n, field(r, "ExamID"), field(r, "Original Folder Name"),
                 field(r, "Source Directory"), field(r, "Subject Folder"),
-                field(r, "Sorted Folder Name"))
+                field(r, "Session Folder"))
             for n, r in enumerate(reader, start=2)  # line 1 is the header
         ]
     return [r for r in rows if r.session.casefold() not in IGNORED_SESSIONS]

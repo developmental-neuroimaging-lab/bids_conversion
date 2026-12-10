@@ -5,6 +5,11 @@ The script reads one DICOM header per ZIP and existing BIDS JSON sidecars. It
 does not convert, rename, or modify any source or destination images. The
 multi-sheet Excel report is overwritten at each run.
 
+Raw and destination modality labels use the same functions as
+pdp_bids_conversion.py: raw labels come from ZIP filenames (raw_label_from_stem)
+and destination labels come from NIfTI filenames (destination_label). PROBE and
+Screen Save are counted separately.
+
 SeriesDescription matches identify config candidates. Other config criteria
 are checked against existing sidecars; when output is missing, those criteria
 are reported as unresolved rather than inferred from raw DICOM.
@@ -30,6 +35,18 @@ from pathlib import Path
 
 from volume_checks import report_unavailable_volumes
 
+from pdp_bids_conversion import (
+    SCREEN_SAVE_LABEL,
+    acknowledged_for_row,
+    archive_series_number,
+    destination_label,
+    label_sort_key,
+    modality_key,
+    raw_label_from_stem,
+    read_conversion_log,
+    suspected_series_numbers,
+)
+
 
 MAPPING_CSV = Path(
     "/Volumes/BIDS/CL_PDP_2026-reconvert/sourcedata/"
@@ -48,28 +65,15 @@ REQUIRED_MAPPING_COLUMNS = {
     "Source Directory",
     "Original Folder Name",
     "Subject Folder",
-    "Sorted Folder Name",
+    "Session Folder",
 }
 IGNORED_SESSIONS = {"dcm2bids-ignore", "ses-unsuccessful"}
 SUBJECT_RE = re.compile(r"sub-[A-Za-z0-9]+\Z")
 SESSION_RE = re.compile(r"ses-[A-Za-z0-9]+\Z")
 ARCHIVE_NUMBER_RE = re.compile(r"^(\d+)-")
 LOCALIZER_NUMBER = 20002
+PROBE_LABEL = "PROBE"
 
-RAW_LABELS = {
-    "T1": ("bravo", "t1", "mpnrage"),
-    "T2star": ("t2*", "t2star", "swan"),
-    "DWI": ("dti", "dwi"),
-    "FMRI": ("fmri", "se_3mm_mb3"),
-    "IHMT": ("ihmt",),
-    "QSM": ("qsm",),
-    "ASL": ("asl",),
-    "MCDESPOT": ("mcdespot",),
-}
-MODALITY_ORDER = (
-    "T1", "T2", "T2star", "DWI", "FMRI", "IHMT", "QSM",
-    "ASL", "MCDESPOT", "PROBE", "Screen Save",
-)
 REPORT_COLUMNS = (
     "timestamp_utc",
     "mapping_row",
@@ -83,6 +87,7 @@ REPORT_COLUMNS = (
     "raw_modalities",
     "destination_modalities",
     "raw_modalities_missing_from_destination",
+    "missing_explained_by_conversion_log",
     "config_rule_ids",
     "matched_config_rule_ids",
     "missing_config_rule_ids",
@@ -100,6 +105,7 @@ SESSION_SUMMARY_COLUMNS = (
     "raw_modalities",
     "destination_modalities",
     "raw_modalities_missing_from_destination",
+    "missing_explained_by_conversion_log",
     "probe_source_count",
     "probe_svs_pfile_count",
     "probe_status",
@@ -165,7 +171,7 @@ def read_jobs(path: Path) -> list[Job]:
         jobs = []
         for index, row in enumerate(reader, start=2):
             source = (row.get("Source Directory") or "").strip()
-            session = (row.get("Sorted Folder Name") or "").strip()
+            session = (row.get("Session Folder") or "").strip()
             jobs.append(
                 Job(
                     row=index,
@@ -332,47 +338,10 @@ def read_bids_images(session: Path) -> tuple[list[BidsImage], list[str]]:
 def bids_modalities(
     images: list[BidsImage], has_probe_pfiles: bool
 ) -> tuple[str, ...]:
-    paths = [image.path for image in images]
-
-    def contains(datatype: str, suffix: str) -> bool:
-        return any(
-            path.parent.name == datatype
-            and nifti_stem(path).casefold().endswith(f"_{suffix.casefold()}")
-            for path in paths
-        )
-
-    found = []
-    if contains("anat", "T1w"):
-        found.append("T1")
-    if contains("anat", "T2w"):
-        found.append("T2")
-    if contains("anat", "T2starw"):
-        found.append("T2star")
-    if contains("dwi", "dwi"):
-        found.append("DWI")
-    if any(path.parent.name == "func" for path in paths):
-        found.append("FMRI")
-    if any(
-        path.parent.name == "anat"
-        and any(s in path.name.casefold() for s in ("ihmt", "mtrmap", "qmt"))
-        for path in paths
-    ):
-        found.append("IHMT")
-    if any("qsm" in path.name.casefold() for path in paths):
-        found.append("QSM")
-    if contains("perf", "asl"):
-        found.append("ASL")
-    if any("mcdespot" in path.name.casefold() for path in paths):
-        found.append("MCDESPOT")
+    found = {destination_label(image.path) for image in images}
     if has_probe_pfiles:
-        found.append("PROBE")
-    if any(
-        path.parent.name == "mrs"
-        and path.name.casefold().endswith("_screensave.nii.gz")
-        for path in paths
-    ):
-        found.append("Screen Save")
-    return tuple(found)
+        found.add(PROBE_LABEL)
+    return tuple(sorted(found, key=label_sort_key))
 
 
 def is_probe_archive(series: Series) -> bool:
@@ -435,39 +404,27 @@ def count_status(source_count: int, destination_count: int) -> str:
     return "COUNT_MISMATCH"
 
 
-def modalities_for(series: Series, candidates: list[Rule]) -> tuple[str, ...]:
-    description = series.description.casefold()
-    found = {
-        label
-        for label, patterns in RAW_LABELS.items()
-        if any(pattern in description for pattern in patterns)
-    }
-    if "t2" in description and "t2star" not in description and "t2*" not in description:
-        found.add("T2")
-    for rule in candidates:
-        if rule.datatype == "dwi":
-            found.add("DWI")
-        elif rule.datatype == "func":
-            found.add("FMRI")
-        elif rule.datatype == "perf":
-            found.add("ASL")
-        elif rule.suffix.casefold() in {"t1w", "mtrmap", "qihmt", "qmt"}:
-            found.add("IHMT" if "ihmt" in description else "T1")
+def modalities_for(series: Series) -> tuple[str, ...]:
+    """Return the raw modality labels for one ZIP, using the converter's name rules.
 
-    localizer = is_localizer(series)
+    Screen Save uses the per-archive rule here (not localizer, not stacked, and
+    not excluded 20002), so the count matches the screen-save check below.
+    """
+    found = set()
     if is_probe_archive(series):
-        found.add("PROBE")
-    if (
-        is_screen_save_archive(series)
-        and not localizer
-        and not is_excluded_screen_save(series)
-    ):
-        found.add("Screen Save")
-    return tuple(label for label in MODALITY_ORDER if label in found)
+        found.add(PROBE_LABEL)
+    if is_screen_save_archive(series):
+        if not is_localizer(series) and not is_excluded_screen_save(series):
+            found.add(SCREEN_SAVE_LABEL)
+    else:
+        label = raw_label_from_stem(series.archive.stem)
+        if label:
+            found.add(label)
+    return tuple(sorted(found, key=label_sort_key))
 
 
 def text_list(values: set[str] | tuple[str, ...] | list[str]) -> str:
-    return ";".join(label for label in MODALITY_ORDER if label in values)
+    return ";".join(sorted(values, key=label_sort_key))
 
 
 def new_row(job: Job, status: str) -> dict[str, object]:
@@ -484,6 +441,7 @@ def new_row(job: Job, status: str) -> dict[str, object]:
         "raw_modalities": "",
         "destination_modalities": "",
         "raw_modalities_missing_from_destination": "",
+        "missing_explained_by_conversion_log": "",
         "config_rule_ids": "",
         "matched_config_rule_ids": "",
         "missing_config_rule_ids": "",
@@ -522,6 +480,21 @@ def rule_matches_metadata(rule: Rule, image: BidsImage) -> bool:
     )
 
 
+def is_logged_incomplete(series: Series, log_row: dict[str, str]) -> bool:
+    """True when the conversion log marks this series or its modality as incomplete.
+
+    Matches a suspected series number from images_suspected_incomplete, or a
+    "<modality> image incomplete" note (Bryce_followup) for one of its labels.
+    """
+    if not log_row:
+        return False
+    number = archive_series_number(series.archive.stem)
+    if number is not None and number in suspected_series_numbers(log_row):
+        return True
+    keys = {modality_key(label) for label in modalities_for(series)}
+    return bool(keys & acknowledged_for_row(log_row))
+
+
 def audit_series(
     job: Job,
     series: Series,
@@ -531,6 +504,8 @@ def audit_series(
     raw: str,
     destination: str,
     missing_modalities: str,
+    explained_missing: str,
+    log_row: dict[str, str],
     warnings: list[str],
     probe_audit: CountAudit,
     screen_save_audit: CountAudit,
@@ -546,6 +521,7 @@ def audit_series(
         raw_modalities=raw,
         destination_modalities=destination,
         raw_modalities_missing_from_destination=missing_modalities,
+        missing_explained_by_conversion_log=explained_missing,
         probe_source_count=probe_audit.source_count,
         probe_svs_pfile_count=probe_audit.destination_count,
         probe_status=probe_audit.status,
@@ -567,9 +543,9 @@ def audit_series(
         return row
 
     candidates = rules_for_description(series.description, rules)
-    series_labels = modalities_for(series, candidates)
+    series_labels = modalities_for(series)
     row["series_modalities"] = ";".join(series_labels)
-    if "PROBE" in series_labels:
+    if PROBE_LABEL in series_labels:
         row.update(
             status=f"PROBE_{probe_audit.status}",
             notes=(
@@ -578,7 +554,7 @@ def audit_series(
             ),
         )
         return row
-    if "Screen Save" in series_labels:
+    if SCREEN_SAVE_LABEL in series_labels:
         row.update(
             status=f"SCREEN_SAVE_{screen_save_audit.status}",
             notes=(
@@ -621,6 +597,8 @@ def audit_series(
         status = "PRESENT_WRONG_LOCATION"
     elif output_images:
         status = "PRESENT_CRITERIA_MISMATCH"
+    elif is_logged_incomplete(series, log_row):
+        status = "SUSPECTED_PARTIAL_IN_LOG"
     else:
         status = "MISSING_CANDIDATE"
 
@@ -642,6 +620,12 @@ def audit_series(
             )
     if status == "MISSING_CANDIDATE":
         notes.append("No matching BIDS NIfTI/JSON output was found.")
+    if status == "SUSPECTED_PARTIAL_IN_LOG":
+        notes.append(
+            "No matching BIDS output, but the conversion log lists this series or "
+            "modality as incomplete (images_suspected_incomplete or Bryce_followup). "
+            "Likely partial source data, not a missing image."
+        )
     if status == "PRESENT_CRITERIA_MISMATCH":
         notes.append("A BIDS image exists, but its sidecar does not meet the config criteria.")
     if status == "PRESENT_WRONG_LOCATION":
@@ -667,7 +651,9 @@ def audit_series(
     return row
 
 
-def audit_job(job: Job, rules: list[Rule]) -> list[dict[str, object]]:
+def audit_job(
+    job: Job, rules: list[Rule], log_row: dict[str, str]
+) -> list[dict[str, object]]:
     if job.ignored:
         return []
     if (
@@ -729,16 +715,15 @@ def audit_job(job: Job, rules: list[Rule]) -> list[dict[str, object]]:
         row["notes"] = "No ZIP archives found."
         return [row]
 
-    candidate_rules = [
-        rules_for_description(item.description, rules) if not item.error else []
-        for item in inventory
-    ]
     raw_labels = set()
-    for item, candidates in zip(inventory, candidate_rules):
-        raw_labels.update(modalities_for(item, candidates))
+    for item in inventory:
+        raw_labels.update(modalities_for(item))
     raw = text_list(raw_labels)
-    missing_modalities = ";".join(
-        sorted(raw_labels - set(destination_labels))
+    missing = raw_labels - set(destination_labels)
+    missing_modalities = text_list(missing)
+    explained = acknowledged_for_row(log_row)
+    explained_missing = text_list(
+        label for label in missing if modality_key(label) in explained
     )
     return [
         audit_series(
@@ -750,6 +735,8 @@ def audit_job(job: Job, rules: list[Rule]) -> list[dict[str, object]]:
             raw,
             destination,
             missing_modalities,
+            explained_missing,
+            log_row,
             warnings,
             probe_audit,
             screen_save_audit,
@@ -845,12 +832,14 @@ def main() -> int:
         if report_unavailable_volumes(sorted(volumes)):
             return 1
 
+        _, log_rows = read_conversion_log()
         rows = []
         jobs_to_audit = [job for job in jobs if not job.ignored]
         for index, job in enumerate(jobs_to_audit, start=1):
             print(f"[{index}/{len(jobs_to_audit)}] {job.subject}/{job.session}")
+            log_row = log_rows.get((job.subject, job.session), {})
             try:
-                rows.extend(audit_job(job, rules))
+                rows.extend(audit_job(job, rules, log_row))
             except (OSError, ValueError, zipfile.BadZipFile) as error:
                 row = new_row(job, "AUDIT_ERROR")
                 row["notes"] = str(error)

@@ -41,7 +41,7 @@ def read_mapping(mapping_path: Path) -> list[dict[str, str]]:
     rows = []
     with mapping_path.open("r", newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
-        required = {"Subject Folder", "Original Folder Name", "Sorted Folder Name"}
+        required = {"Subject Folder", "Original Folder Name", "Session Folder"}
         missing = required.difference(reader.fieldnames or [])
         if missing:
             raise ValueError(
@@ -51,7 +51,7 @@ def read_mapping(mapping_path: Path) -> list[dict[str, str]]:
             rows.append({
                 "subject_folder": row["Subject Folder"].strip(),
                 "original_folder": row["Original Folder Name"].strip(),
-                "session": row["Sorted Folder Name"].strip(),
+                "session": row["Session Folder"].strip(),
             })
     return rows
 

@@ -71,7 +71,7 @@ REQUIRED_COLUMNS = {
     "ExamID",
     "Original Folder Name",
     "Subject Folder",
-    "Sorted Folder Name",
+    "Session Folder",
 }
 DATE_PATTERN = re.compile(r"(?<!\d)(\d{8})(?!\d)")
 EXAM_ID_SUFFIX_PATTERN = re.compile(r"(\d{5})$")
@@ -314,7 +314,7 @@ def read_mapping_rows(mapping_csv: Path) -> tuple[list[str], list[dict[str, str]
                     row_number=row_number,
                     original_folder_name=row["Original Folder Name"].strip(),
                     subject=row["Subject Folder"].strip(),
-                    session=row["Sorted Folder Name"].strip(),
+                    session=row["Session Folder"].strip(),
                     exam_id=row["ExamID"].strip(),
                 )
             )

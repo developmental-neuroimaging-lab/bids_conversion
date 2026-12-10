@@ -59,7 +59,7 @@ BIDS_ROOT = Path("/Volumes/BIDS/CL_PDP_2026-reconvert/site-Calgary")
 LOG_FILE = Path("/Volumes/BIDS/CL_PDP_2026-reconvert/code/PDP_Pfiles_to_BIDS_log.csv")
 
 IGNORED_SESSION_LABELS = {"dcm2bids-ignore", "ses-unsuccessful"}
-REQUIRED_COLUMNS = {"Subject Folder", "Sorted Folder Name"}
+REQUIRED_COLUMNS = {"Subject Folder", "Session Folder"}
 SUBJECT_PATTERN = re.compile(r"sub-[A-Za-z0-9]+\Z")
 SESSION_PATTERN = re.compile(r"ses-[A-Za-z0-9]+\Z")
 SERIES_PATTERN = re.compile(r"(?i)series(\d+)")
@@ -129,7 +129,7 @@ def read_session_jobs(mapping_csv: Path) -> tuple[list[SessionJob], int]:
             raise ValueError(f"Mapping CSV is missing required columns: {missing}")
 
         for row_number, row in enumerate(reader, start=2):
-            session = (row.get("Sorted Folder Name") or "").strip()
+            session = (row.get("Session Folder") or "").strip()
             if session.casefold() in IGNORED_SESSION_LABELS:
                 ignored_rows += 1
                 continue
@@ -141,7 +141,7 @@ def read_session_jobs(mapping_csv: Path) -> tuple[list[SessionJob], int]:
                 )
             if not SESSION_PATTERN.fullmatch(session):
                 raise ValueError(
-                    f"Invalid Sorted Folder Name on mapping row {row_number}: "
+                    f"Invalid Session Folder on mapping row {row_number}: "
                     f"{session!r}"
                 )
 
